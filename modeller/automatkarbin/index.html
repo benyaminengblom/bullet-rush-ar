@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="sv"><head><meta charset="utf-8">
+<title>Automatkarbin i 3D</title>
+<meta name="claude:search" content="Interaktiv 3D-visare med en realistisk automatkarbin av AK-typ i svart stål och lackat trä mot en mörk lokal. Dra för att snurra den åt alla håll, ladda om genom att vicka ut magasinet och dra spännhandtaget, zooma in, välj vinklar eller låt den rotera. AK rifle 3D model viewer, turntable.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:#23272b;color:#f3f1ec;font:16px/1.4 "Barlow Semi Condensed","Arial Narrow",system-ui,sans-serif;overflow:hidden}
+#stage{position:fixed;inset:0;background:#23272b url(bg.jpg) center/cover;transition:opacity .3s}
+body.studio #stage{background:radial-gradient(ellipse 75% 70% at 50% 42%,#8d9092,#54575a 55%,#25272a)}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab;outline-offset:-4px}
+canvas:active{cursor:grabbing}
+#load{position:fixed;inset:0;display:grid;place-content:center;gap:12px;text-align:center;background:#23272b;transition:opacity .5s}
+#load.done{opacity:0;pointer-events:none}
+#load p{margin:0}
+progress{width:min(260px,70vw);height:6px;accent-color:#f3f1ec}
+#hint{margin-block:0!important;text-align:center;position:fixed;left:0;right:0;top:18px;margin:auto;width:max-content;max-width:calc(100% - 32px);padding:7px 14px;border-radius:4px;background:#15181bcc;pointer-events:none}
+nav{position:fixed;left:0;right:0;bottom:max(14px,env(safe-area-inset-bottom));display:flex;flex-wrap:wrap;justify-content:center;gap:6px;padding:0 12px;pointer-events:none}
+nav div{display:flex;pointer-events:auto;background:#15181be0;border-radius:6px;overflow:hidden}
+button{min-height:44px;padding:0 13px;border:0;background:none;color:inherit;font:inherit;cursor:pointer}
+button:hover{background:#ffffff1c}
+button[aria-pressed=true]{background:#f3f1ec;color:#15181b}
+button:focus-visible{outline:2px solid #fff;outline-offset:-3px}
+@media(max-width:480px){button{padding:0 9px;font-size:15px}}
+</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500&display=swap">
+</head><body>
+<div id="stage"><canvas id="c" tabindex="0" aria-label="3D-modell av en automatkarbin. Dra eller använd piltangenterna för att snurra, plus och minus för att zooma. Knappen Ladda om visar en omladdning."></canvas></div>
+<p id="hint" role="status"></p>
+<nav aria-label="Vyer">
+<div id="views"></div>
+<div><button id="auto">Ladda om</button><button id="spin" aria-pressed="false">Snurra själv</button><button id="env" aria-pressed="false">Studioljus</button></div>
+</nav>
+<div id="load"><p id="msg">Laddar automatkarbinen</p><progress id="bar" max="1" value="0"></progress></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js"}}</script>
+<script type="module">
+import * as T from 'three';
+const $=i=>document.getElementById(i), TOTAL=9241627;
+const fail=e=>{console.error(e);$('msg').textContent='Det gick inte att visa 3D-modellen. Ladda om sidan, eller prova en annan webbläsare.';$('bar').hidden=true};
+try{
+// ---------- hämta och packa upp modellen ----------
+const res=await fetch('ak.json'); if(!res.ok)throw Error('HTTP '+res.status);
+const rd=res.body.getReader(),chunks=[];let got=0;
+for(;;){const{done,value}=await rd.read();if(done)break;chunks.push(value);got+=value.length;$('bar').value=Math.min(got/TOTAL,1)}
+const bin=atob(JSON.parse(await new Blob(chunks).text()).gzip),by=new Uint8Array(bin.length);for(let i=0;i<by.length;i++)by[i]=bin.charCodeAt(i);
+const blob=new Blob([by]);
+const sig=new Uint8Array(await blob.slice(0,2).arrayBuffer());
+const raw=await(sig[0]===31&&sig[1]===139?new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))):new Response(blob)).arrayBuffer();
+const hl=new Uint32Array(raw,0,1)[0], meta=JSON.parse(new TextDecoder().decode(new Uint8Array(raw,4,hl)));
+const part={};let off=4+hl;for(const[n,l]of meta.parts){part[n]=new Uint8Array(raw,off,l);off+=l}
+const unshuffle=(a,b)=>{const n=a.length/b,o=new Uint8Array(a.length);for(let k=0;k<b;k++)for(let i=0;i<n;i++)o[i*b+k]=a[k*n+i];return o.buffer};
+const Q=new Uint16Array(unshuffle(part.pos,2)),Nn=new Int16Array(unshuffle(part.nrm,2)),I=new Int32Array(unshuffle(part.idx,4));
+for(let i=1;i<I.length;i++)I[i]+=I[i-1];
+const V=meta.verts,P=new Float32Array(V*3),N=new Float32Array(V*3),M=new Float32Array(V);
+for(let i=0;i<V;i++){for(let k=0;k<3;k++){P[i*3+k]=Q[i*4+k]*meta.s+meta.lo[k];N[i*3+k]=Nn[i*4+k]/32767}M[i]=Math.round(Nn[i*4+3]/1000)}
+const geo=new T.BufferGeometry();
+geo.setAttribute('position',new T.BufferAttribute(P,3));geo.setAttribute('normal',new T.BufferAttribute(N,3));
+geo.setAttribute('mat',new T.BufferAttribute(M,1));
+const ALL=new Uint32Array(I.buffer),RG=meta.range;
+// sammanhängande delar i filen blir egna rörliga objekt
+const cutGeo=(a,b)=>{const i0=RG[a][0],i1=RG[b][0]+RG[b][1],g=new T.BufferGeometry();for(const k in geo.attributes)g.setAttribute(k,geo.attributes[k]);
+ g.setIndex(new T.BufferAttribute(ALL.subarray(i0,i1),1));const h=[],bx=new T.Box3(),v=new T.Vector3();
+ for(let i=i0,n=0;i<i1;i+=17,n++){v.fromArray(P,ALL[i]*3);bx.expandByPoint(v);if(n%47===0)h.push(v.clone())}
+ g.boundingBox=bx;g.boundingSphere=bx.getBoundingSphere(new T.Sphere());g.boundingSphere.radius+=4;return{g,h}};
+
+// ---------- scen ----------
+const cv=$('c'),R=new T.WebGLRenderer({canvas:cv,antialias:true,alpha:true,powerPreference:'high-performance'});
+R.toneMapping=T.ACESFilmicToneMapping;R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
+const scene=new T.Scene(),cam=new T.PerspectiveCamera(24,1,20,14000);
+const aniso=Math.min(8,R.capabilities.getMaxAnisotropy());
+const tex=async(u,rep=true)=>{const t=await new T.TextureLoader().loadAsync(u);t.colorSpace=T.NoColorSpace;if(rep)t.wrapS=t.wrapT=T.RepeatWrapping;t.anisotropy=aniso;return t};
+const[pebble,grain,wear,mask]=await Promise.all([tex('pebble.jpg'),tex('grain.jpg'),tex('wear.jpg'),tex('mask.png',false)]);
+const vol=(d,s,f)=>{const t=new T.Data3DTexture(d,...s);t.format=f;t.minFilter=t.magFilter=T.LinearFilter;t.unpackAlignment=1;t.needsUpdate=true;return t};
+const b1=vol(part.b1,meta.d1,T.RGFormat),b2=vol(part.b2,meta.d2,T.RGBAFormat);
+const pm=new T.PMREMGenerator(R);
+const envOf=a=>{const f=new Float32Array(512*256*4);
+  for(let y=0;y<256;y++)for(let x=0;x<512;x++){const s=((255-y)*512+x)*4,d=(y*512+x)*4,e=2**(a[s+3]-128)/255;f[d]=a[s]*e;f[d+1]=a[s+1]*e;f[d+2]=a[s+2]*e;f[d+3]=1}
+  const t=new T.DataTexture(f,512,256,T.RGBAFormat,T.FloatType);t.mapping=T.EquirectangularReflectionMapping;t.magFilter=t.minFilter=T.NearestFilter;t.needsUpdate=true;return pm.fromEquirectangular(t).texture};
+const envs=[envOf(part.envA),envOf(part.envB)];
+
+// märkning: höjdkarta för ingraverad text
+const tc=document.createElement('canvas');tc.width=2048;tc.height=512;
+{const g=tc.getContext('2d');g.fillStyle='#000';g.fillRect(0,0,2048,512);g.fillStyle='#fff';g.textBaseline='middle';
+ const w=(s,x,y,f)=>{g.font=f;g.fillText(s,x,y)};
+ // rad 0: slidens högra sida, rad 1: vänstra, rad 2: stommen, rad 3: pipan
+ w('MODELL 26',40,64,'600 74px Arial');w('KAL. 7,62×39',40,192,'600 74px Arial');w('K 047626',40,320,'600 74px Arial');w('9×19',40,448,'600 84px Arial')}
+const label=new T.CanvasTexture(tc);label.colorSpace=T.NoColorSpace;label.anisotropy=aniso;
+
+const patch=s=>{const u=s.__u;
+ Object.assign(s.uniforms,u);
+ Object.assign(s.uniforms,{tPeb:{value:pebble},tGr:{value:grain},tWe:{value:wear},tMask:{value:mask},tLab:{value:label},tB1:{value:b1},tB2:{value:b2},
+  uLo:{value:new T.Vector3(...meta.olo)},uD1:{value:new T.Vector3(...meta.d1)},uD2:{value:new T.Vector3(...meta.d2)}});
+ s.vertexShader=s.vertexShader.replace('#include <common>','#include <common>\nattribute float mat;varying vec3 oP;varying vec3 oN;flat varying float oM;')
+  .replace('#include <begin_vertex>','#include <begin_vertex>\noP=position;oN=normal;oM=mat;');
+ s.fragmentShader=s.fragmentShader.replace('#include <common>',`#include <common>
+ precision highp sampler3D;
+ varying vec3 oP;varying vec3 oN;flat varying float oM;
+ uniform sampler2D tPeb,tGr,tWe,tMask,tLab;uniform sampler3D tB1,tB2;uniform vec3 uLo,uD1,uD2;
+ uniform float uMov,uHot,uS,uM;
+ float B1(vec3 p){vec2 b=texture(tB1,((p-uLo)/2.+.5)/uD1).rg;return mix(b.r,b.g,uMov);}
+ vec4 B2(vec3 p){return texture(tB2,((p-uLo)/6.+.5)/uD2);}
+ vec3 tri(sampler2D t,vec3 p,vec3 w,float s,out float b){
+  vec3 x=texture2D(t,p.zy*s).rgb,y=texture2D(t,p.xz*s+.37).rgb,z=texture2D(t,p.xy*s+.71).rgb;
+  b=dot(w,vec3(x.b,y.b,z.b));x=x*2.-1.;y=y*2.-1.;z=z*2.-1.;
+  return w.x*vec3(0.,x.g,x.r)+w.y*vec3(y.r,0.,y.g)+w.z*vec3(z.r,z.g,0.);}
+ vec3 triC(sampler2D t,vec3 p,vec3 w,float s){return texture2D(t,p.zy*s).rgb*w.x+texture2D(t,p.xz*s+.37).rgb*w.y+texture2D(t,p.xy*s+.71).rgb*w.z;}
+ // text: rad r, start (u,v), höjd h, riktning d
+ float txt(vec2 p,float r,vec2 o,float h,float d){vec2 q=vec2((p.x-o.x)*d,(p.y-o.y))/h; if(q.x<0.||q.x>15.||q.y<0.||q.y>1.)return 0.;
+  return texture2D(tLab,vec2(q.x/16.,1.-(r+1.-q.y)/4.)).r;}
+ float lab(vec3 p,vec3 n){float a=0.;
+  if(oM<.5&&abs(n.z)>.9&&p.y<0.&&p.x>420.){a=p.z<0.?max(txt(p.xy,0.,vec2(484.,-27.),8.,-1.),txt(p.xy,1.,vec2(484.,-38.),8.,-1.)):txt(p.xy,2.,vec2(458.,-34.),8.,1.);}
+  return a;}
+ float gAO,gSpec;vec3 gN;`)
+ .replace('#include <map_fragment>',`
+ vec3 on=normalize(oN),w=pow(abs(on),vec3(5.));w/=w.x+w.y+w.z;
+ float hB,gB,fB;
+ float edge=.5-B1(oP),cav=max(-edge,0.);edge=max(edge,0.);
+ vec4 o1=B2(oP+on*4.),o2=B2(oP+on*12.);bool wood=oM>8.5,ammo=oM>6.5&&!wood;if(ammo){edge=0.;cav=0.;}
+ gAO=(1.-.75*smoothstep(.14,.72,o1.r))*(1.-.8*smoothstep(.12,.62,o2.g));
+ // delar som dragits isär får öppet ljus i stället för den bakade skuggan
+ float own=.9*(1.-.75*smoothstep(.14,.72,mix(o1.b,o1.a,uMov)));
+ float op=uMov>.5?(oP.y<0.?uM:uS*.5):0.;
+ gAO=ammo?.85:mix(gAO,max(gAO,own),op);
+ vec3 g1=tri(tGr,oP,w,1./118.,gB),g2=tri(tGr,oP.yzx+31.,w.yzx,1./41.,fB);
+ vec3 we=triC(tWe,oP,w,1./150.),wf=triC(tWe,oP+17.,w,1./47.);
+ bool steel=oM<.5||(oM>3.5&&oM<4.5)||(oM>1.5&&oM<3.5)||(oM>4.5&&oM<5.5);
+ float pm=oM>.5&&oM<1.5&&abs(oP.z)>23.?texture2D(tMask,(oP.xy-vec2(-46.,-242.))/vec2(156.5,182.5)).r*smoothstep(.5,.8,abs(on.z)):0.;
+ vec3 pg=vec3(0.);if(pm>.01)pg=tri(tPeb,oP,w,1./88.,hB);
+ float L=lab(oP,on);
+ float bs=steel?.12:wood?.07:.3;
+ vec3 dn=g1*bs+vec3(g2)*bs*.6+pg*pm*.95;
+ if(L>0.||oM<2.5){float e=.22;vec2 dl=vec2(lab(oP+vec3(e,0.,0.),on)-lab(oP-vec3(e,0.,0.),on),lab(oP+vec3(0.,e,0.),on)-lab(oP-vec3(0.,e,0.),on));dn.xy-=dl*.55;}
+ dn-=on*dot(dn,on);gN=normalize(on-dn);
+ // slitage: blankt på utstickande kanter, damm i hörn
+ float nz=gB*.6+fB*.4;
+ float ed=smoothstep(.045,.17,edge+(nz-.5)*.12+(wf.r-.1)*.05);
+ float scr=smoothstep(.25,.8,we.r)*smoothstep(.42,.62,we.g);
+ float dust=smoothstep(.03,.2,cav+(nz-.5)*.12)+.35*smoothstep(.5,.75,we.g);
+ vec3 c;float ro,me;
+ if(oM<.5){c=vec3(.05,.051,.054);ro=.36;me=.9;}
+ else if(oM<1.5){c=vec3(.031,.031,.0315);ro=.58;me=0.;}
+ else if(oM<2.5){c=vec3(.075,.076,.08);ro=.3;me=.95;}
+ else if(oM<3.5){c=vec3(.05,.05,.053);ro=.45;me=.85;}
+ else if(oM<4.5){c=vec3(.055,.056,.06);ro=.38;me=steel?.92:0.;}
+ else if(oM<5.5){c=vec3(.04,.04,.042);ro=.42;me=.85;}
+ else if(oM<6.5){c=vec3(.72,.78,.66);ro=.4;me=0.;}
+ else if(oM<7.5){c=vec3(.72,.49,.2);ro=.27+fB*.16;me=1.;c*=.75+.35*gB;}
+ else if(wood){
+  bool gp=oP.x<160.&&oP.x>-12.&&oP.y<-76.;vec2 g=gp?vec2(-.23,-.973):vec2(.997,oP.x<0.?.07:.0);
+  vec3 q=vec3(dot(oP.xy,g),dot(oP.xy,vec2(-g.y,g.x)),oP.z);float n1,n2,n3;
+  tri(tGr,vec3(q.x*.11,q.yz),w,1./95.,n1);tri(tGr,vec3(q.x*.035,q.yz)+9.,w,1./48.,n2);tri(tGr,vec3(q.x*.06,q.yz)+4.,w,1./17.,n3);
+  float rg=.5+.5*sin(q.y*.1+q.z*.08+n1*11.+q.x*.004);
+  float t=smoothstep(.05,1.05,rg*.55+n2*.5);c=mix(vec3(.062,.014,.005),vec3(.225,.074,.02),t);
+  c*=mix(.62,1.,smoothstep(.3,.5,n3))*(.8+.4*gB);ro=.17+n3*.08+.02*we.g;me=0.;}
+ else{c=vec3(.66,.34,.2);ro=.24+fB*.16;me=1.;c*=.75+.35*gB;}
+ if(oM<5.5||wood){
+  if(!wood)c*=.84+.32*mix(gB,we.g,.4);ro+=(we.g-.5)*.2+(fB-.5)*.16;
+  if(steel){float k=clamp(ed*.6+scr*.35,0.,1.);c=mix(c,vec3(.44,.415,.385),k*.85);ro=mix(ro,.33,k*.8);me=mix(me,1.,k);}
+  else if(wood){float k=clamp(ed*.7+scr*.16,0.,1.);c=mix(c,vec3(.3,.12,.04),k*.4);ro=mix(ro,.42,k*.5);}
+  else{float k=clamp(ed*.5+scr*.22,0.,1.);c=mix(c,vec3(.105,.098,.09),k*.75);ro=mix(ro,.45,k*.6);}
+  vec3 dc=vec3(.125,.108,.088);float dk=clamp(dust*(wood?.05:.1),0.,.4);c=mix(c,dc,dk*(steel?.5:.36));me*=1.-dk*.8;ro=mix(ro,.9,dk);
+  if(pm>.01){c*=mix(1.,.55+.75*hB,pm);ro+=.08*pm;}
+  c=mix(c,c*.35,L*.75);
+ }
+ diffuseColor.rgb=c;gSpec=ro;float gMe=me;`)
+ .replace('#include <roughnessmap_fragment>','float roughnessFactor=clamp(gSpec,.12,1.);')
+ .replace('#include <metalnessmap_fragment>','float metalnessFactor=gMe;')
+ .replace('#include <normal_fragment_maps>','normal=normalize(vMN*gN);totalEmissiveRadiance+=uHot*vec3(.007,.0085,.011)*(1.+4.*pow(1.-saturate(abs(dot(normal,normalize(vViewPosition)))),3.));')
+ .replace('#include <aomap_fragment>',`reflectedLight.indirectDiffuse*=gAO;
+  float dNV=saturate(dot(geometryNormal,geometryViewDir));
+  reflectedLight.indirectSpecular*=saturate(pow(dNV+gAO,exp2(-16.*material.roughness-1.))-1.+gAO);
+  reflectedLight.directDiffuse*=mix(.6,1.,gAO);reflectedLight.directSpecular*=mix(.35,1.,gAO);`)
+ .replace('uniform vec3 diffuse;','uniform vec3 diffuse;uniform mat3 vMN;');
+};
+const uS={value:0},uM={value:0};
+const make=(g,mov)=>{const m=new T.MeshPhysicalMaterial({color:0xffffff,roughness:.5,metalness:1}),o=new T.Mesh(g,m);
+ o.u={uMov:{value:mov},uHot:{value:0},uS,uM,vMN:{value:o.normalMatrix}};
+ m.onBeforeCompile=s=>{s.__u=o.u;patch(s)};m.customProgramCacheKey=()=>'p';o.castShadow=o.receiveShadow=true;return o};
+const gB=cutGeo('recv','wood'),gS=cutGeo('bolt','bolt'),gM=cutGeo('mag','mag'),gR=cutGeo('case','bullet');
+const body=make(gB.g,0),slide=make(gS.g,1),mag=make(gM.g,1),round=make(gR.g,1);mag.add(round);
+// patronen i loppet och den som kastas ut delar geometri med magasinets översta
+const UP=new T.Vector3(-.28,.96,0),RC=new T.Vector3(360,-10,0);
+const loose=()=>{const p=new T.Group(),m=make(gR.g,1);m.position.copy(RC).negate();p.add(m);p.visible=false;return p};
+const chamb=loose(),fly=loose();
+const mesh=new T.Group();mesh.add(body,slide,mag,chamb,fly);
+const MID=new T.Vector3(382,-90,0);mesh.position.copy(MID).negate();
+const gun=new T.Group();gun.add(mesh);scene.add(gun);
+// osynliga lådor som avgör vad pekaren tar i
+const box=(par,part,x0,x1,y0,y1,z0,z1)=>{const b=new T.Mesh(new T.BoxGeometry(x1-x0,y1-y0,z1-z0));b.position.set((x0+x1)/2,(y0+y1)/2,(z0+z1)/2);b.visible=false;b.part=part;par.add(b);return b};
+const HIT=[box(slide,'slide',335,425,-16,42,30,84),box(mesh,'',0,524,-70,70,-31,31),box(mesh,'',524,840,-66,80,-40,40),box(mesh,'',-500,0,-180,0,-32,32)];
+for(const[a,b,c,d]of[[300,424,-140,-20],[330,470,-240,-130],[390,560,-340,-230],[450,600,-420,-320]])HIT.push(box(mag,'mag',a,b,c,d,-30,30));
+const sun=new T.DirectionalLight(0xffe2bd,3);sun.position.set(-700,1240,840);sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-900,right:900,top:900,bottom:-900,near:100,far:3400});
+sun.shadow.mapSize.set(4096,4096);sun.shadow.bias=-.0006;sun.shadow.normalBias=2.2;sun.shadow.radius=4.5;scene.add(sun);
+const rim=new T.DirectionalLight(0xcfe0ff,1.1);rim.position.set(1000,520,-1000);scene.add(rim);
+
+// ---------- styrning: modellen vrids, ljuset står still ----------
+const VIEWS={'Höger':[0,0],'Vänster':[Math.PI,0],'Fram':[-Math.PI/2,0],'Bak':[Math.PI/2,0],'Ovan':[0,Math.PI/2],'Under':[0,-Math.PI/2]};
+const TILT=0; // samma lätta lutning som på bilden
+let yaw=Math.PI+.2,pitch=.1,zoom=1,ty=null,tp=null,vy=0,vp=0,spin=false,dirty=3,panX=0,panY=0;
+const still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+$('views').innerHTML=Object.keys(VIEWS).map(k=>`<button data-v="${k}">${k}</button>`).join('');
+const wake=()=>{dirty=Math.max(dirty,2)};
+const near=(a,b)=>b+Math.round((a-b)/(2*Math.PI))*2*Math.PI;
+$('views').onclick=e=>{const v=VIEWS[e.target.dataset.v];if(!v)return;setSpin(false);vy=vp=0;ty=near(yaw,v[0]);tp=near(pitch,v[1]);panX=panY=0;if(still){yaw=ty;pitch=tp;ty=tp=null}wake()};
+const setSpin=v=>{spin=v;$('spin').setAttribute('aria-pressed',v);if(v){ty=tp=null}wake()};
+$('spin').onclick=()=>setSpin(!spin);
+let studio=false;const light=()=>{scene.environment=envs[+studio];scene.environmentIntensity=studio?1.0:1.3;sun.intensity=studio?1.6:4.2;sun.color.set(studio?0xffffff:0xfff0da);rim.intensity=studio?1.6:1.1;R.toneMappingExposure=studio?1:1.05;document.body.classList.toggle('studio',studio);$('env').setAttribute('aria-pressed',studio);wake()};
+$('env').onclick=()=>{studio=!studio;light()};light();
+// ---------- ladda om: magasin (0 = i, TRAVEL = ute) och slid (0 = stängd, BACK = bakåt) ----------
+const TRAVEL=430,BACK=185,CAP=30;
+let magP=0,magT=0,sl=0,slT=0,rounds=CAP,loaded=false,cocked=false,swapped=false,grab=null,busy=false,hot='',flyT=9,shift=0;
+const say=()=>{let t;
+ if(grab)t=grab.part==='slide'?'Dra spännhandtaget hela vägen bakåt och släpp.':grab.from<TRAVEL/2?'Dra ut magasinet och släpp.':'Tryck in magasinet i vapnet och släpp.';
+ else if(magT>0)t='Dra magasinet uppåt i vapnet för att ladda.';
+ else if(!loaded&&rounds)t='Dra spännhandtaget på höger sida bakåt och släpp.';
+ else if(!rounds)t='Magasinet är tomt. Dra det nedåt för att byta.';
+ else t='Dra magasinet nedåt för att ladda om. Dra bakgrunden för att snurra.';
+ const c=`${loaded?1:0} i loppet, ${magT>0?0:rounds} i magasinet`;t+=' '+c+'.';if($('hint').textContent!==t)$('hint').textContent=t};
+const ray=new T.Raycaster(),nd=new T.Vector2();
+const pick=e=>{nd.set(e.clientX/W*2-1,1-e.clientY/H*2);ray.setFromCamera(nd,cam);const h=ray.intersectObjects(HIT,false)[0];return h&&h.object.part?{part:h.object.part}:null};
+// hur många bildpunkter en enhet längs delens bana motsvarar på skärmen
+const track=part=>{const o=part==='mag'?new T.Vector3(445,-200,0).applyQuaternion(mag.quaternion).add(mag.position):new T.Vector3(385-sl,14,60),d=part==='mag'?UP.clone().negate():new T.Vector3(-1,0,0);
+ const a=mesh.localToWorld(o.clone()).project(cam),b=mesh.localToWorld(o.add(d)).project(cam);return[(b.x-a.x)*W/2,(a.y-b.y)*H/2]};
+const hold=e=>{grab.id=e.pointerId;const[x,y]=track(grab.part);const l=Math.hypot(x,y),full=H*.62/(2*Math.tan(cam.fov*Math.PI/360)*cam.position.z)*1.6;
+ // pekar banan rakt mot kameran: låt drag nedåt gälla
+ grab.dir=l>full*.4?[x/l,y/l]:[0,1];grab.k=1/Math.max(l,full*.4);grab.pos=grab.part==='mag'?magP:sl;grab.from=grab.pos;hot=grab.part;say()};
+const pull=(dx,dy)=>{const d=(dx*grab.dir[0]+dy*grab.dir[1])*grab.k;
+ if(grab.part==='mag'){grab.pos=Math.min(TRAVEL,Math.max(0,grab.pos+d));magP=magT=grab.pos;magMoved()}
+ else{grab.pos=Math.min(BACK,Math.max(0,grab.pos+d));sl=slT=grab.pos;slideMoved()}};
+const drop=()=>{if(grab.part==='mag'){const out=grab.from<TRAVEL/2?magP>TRAVEL*.22:magP>TRAVEL*.78;magT=out?TRAVEL:0}else slT=0;grab=null;say();wake()};
+const magMoved=()=>{if(magP>TRAVEL*.75&&!swapped){swapped=true;rounds=CAP}if(magP<1)swapped=false}; // ett nytt, fullt magasin
+const slideMoved=()=>{
+ if(sl>BACK*.85&&!cocked){cocked=true;if(loaded){loaded=false;flyT=0}say()}
+ if(sl<2&&cocked){cocked=false;if(magP<2&&rounds){rounds--;loaded=true}say()}};
+const until=f=>new Promise(r=>{const c=()=>f()?r():requestAnimationFrame(c);c()}),pause=t=>new Promise(r=>setTimeout(r,t));
+$('auto').onclick=async()=>{if(busy)return;busy=true;$('auto').disabled=true;setSpin(false);
+ magT=TRAVEL;say();wake();await until(()=>TRAVEL-magP<1);await pause(350);
+ magT=0;say();wake();await until(()=>magP<.5);await pause(250);
+ slT=BACK;wake();await until(()=>BACK-sl<1.5);await pause(200);slT=0;wake();await until(()=>sl<.5);
+ busy=false;$('auto').disabled=false;say()};
+const ptr=new Map();let pd=0;
+const setZoom=z=>{zoom=Math.min(9,Math.max(.6,z));wake()};
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);ptr.set(e.pointerId,[e.clientX,e.clientY]);pd=0;ty=tp=null;vy=vp=0;setSpin(false);
+ if(ptr.size===1&&!busy)grab=pick(e);else if(grab)drop();if(grab)hold(e)};
+cv.onpointermove=e=>{const p=ptr.get(e.pointerId);if(!p){const h=busy?null:pick(e),n=h?h.part:'';if(n!==hot){hot=n;cv.style.cursor=n?(n==='mag'?'ns-resize':'ew-resize'):'';wake()}return}const dx=e.clientX-p[0],dy=e.clientY-p[1];p[0]=e.clientX;p[1]=e.clientY;
+ if(grab){if(grab.id===e.pointerId)pull(dx,dy)}
+ else if(ptr.size===1){const k=.0085/Math.sqrt(Math.max(1,zoom));const s=Math.cos(pitch)<0?-1:1;vy=dx*k*s;vp=dy*k;yaw+=vy;pitch+=vp}
+ else{const[a,b]=[...ptr.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pd)setZoom(zoom*d/pd);pd=d;panX+=dx/2;panY+=dy/2}
+ wake()};
+cv.onpointerup=cv.onpointercancel=e=>{ptr.delete(e.pointerId);if(grab&&grab.id===e.pointerId){drop();if(e.pointerType!=='mouse')hot=''}pd=0;wake()};
+cv.addEventListener('wheel',e=>{e.preventDefault();setZoom(zoom*Math.exp(-e.deltaY*(e.deltaMode?.04:.0014)))},{passive:false});
+cv.onkeydown=e=>{const k={ArrowLeft:[-.12,0],ArrowRight:[.12,0],ArrowUp:[0,-.12],ArrowDown:[0,.12]}[e.key];
+ if(k){yaw+=k[0];pitch+=k[1];ty=tp=null;setSpin(false)}else if(e.key==='+')setZoom(zoom*1.15);else if(e.key==='-')setZoom(zoom/1.15);else return;e.preventDefault();wake()};
+let W=0,H=0;const size=()=>{W=innerWidth;H=innerHeight;R.setPixelRatio(Math.min(devicePixelRatio,W<700?2:1.75));R.setSize(W,H,false);cam.aspect=W/H;cam.updateProjectionMatrix();wake()};
+addEventListener('resize',size);size();
+const hv=new T.Vector3();
+// magasinet vickas runt främre klacken och dras sedan nedåt
+const magPose=()=>{const t=Math.min(1,magP/110),a=.42*t*t*(3-2*t),d=Math.max(0,magP-45)*(magP<110?(magP-45)/65:1),c=Math.cos(a),n=Math.sin(a),x=423,y=-48;
+ mag.rotation.z=a;mag.position.set(x-(c*x-n*y),y-(n*x+c*y),0).addScaledVector(UP,-d)};
+const pose=()=>{gun.rotation.set(pitch,0,0);gun.rotateY(yaw);gun.rotateZ(TILT*Math.max(0,Math.cos(pitch)));
+ magPose();slide.position.x=-sl;uS.value=sl/BACK;uM.value=Math.min(1,magP/60);
+ round.visible=rounds>0;chamb.visible=false;
+ slide.u.uHot.value=hot==='slide'&&!grab?1:0;mag.u.uHot.value=round.u.uHot.value=hot==='mag'&&!grab?1:0;
+ gun.position.copy(UP).multiplyScalar(magP*.52).applyQuaternion(gun.quaternion);gun.position.z=0;
+ gun.updateMatrixWorld();
+ // minsta avstånd där hela modellen ryms ovanför knapparna
+ const t=Math.tan(cam.fov*Math.PI/360),bar=W<560?125:75,fy=t*(1-(bar+100)/Math.max(H,380)),fx=t*cam.aspect*.9;let D=0;
+ for(const[o,h]of[[body,gB.h],[slide,gS.h],[mag,gM.h]])for(const p of h){hv.copy(p).applyQuaternion(o.quaternion).add(o.position).add(mesh.position).applyQuaternion(gun.quaternion).add(gun.position);D=Math.max(D,hv.z+Math.abs(hv.y)/fy,hv.z+Math.abs(hv.x)/fx)}
+ D/=zoom;
+ cam.position.set(0,0,D);const u=2*D*t/H;const lim=700;panX=Math.max(-lim/u,Math.min(lim/u,panX));panY=Math.max(-lim/u,Math.min(lim/u,panY));
+ cam.position.x=-panX*u;cam.position.y=panY*u-(bar-50)/2*u;cam.near=Math.max(20,D-1300);cam.far=D+1600;cam.updateProjectionMatrix()};
+let last=performance.now();
+const frame=now=>{const dt=Math.min(.05,(now-last)/1000);last=now;let move=false;
+ if(ty!==null){const k=1-Math.exp(-dt*7);yaw+=(ty-yaw)*k;pitch+=(tp-pitch)*k;move=true;if(Math.abs(ty-yaw)+Math.abs(tp-pitch)<.0008){yaw=ty;pitch=tp;ty=tp=null}}
+ else if(!ptr.size&&Math.abs(vy)+Math.abs(vp)>.0004&&!still){yaw+=vy;pitch+=vp;const k=Math.exp(-dt*4.5);vy*=k;vp*=k;move=true}
+ if(ptr.size){vy*=.8;vp*=.8}
+ if(spin){yaw+=dt*.55;move=true}
+ if(!grab||grab.part!=='mag')if(Math.abs(magT-magP)>.01){const d=magT-magP,v=dt*(magT?1000:1150);magP=Math.abs(d)<=v*.6?(Math.abs(d)<.5?magT:magP+d*Math.min(1,dt*14)):magP+Math.sign(d)*v*.8;magMoved();if(magP===magT)say();move=true}
+ if(!grab||grab.part!=='slide')if(Math.abs(slT-sl)>.01){const d=slT-sl,v=dt*(slT?640:3000);sl=Math.abs(d)<=v?slT:sl+Math.sign(d)*v;slideMoved();move=true}
+ if(flyT<1.1){flyT+=dt;fly.visible=flyT<1.1;fly.position.set(372+flyT*260,10+flyT*620-flyT*flyT*1150,34+flyT*620);fly.rotation.set(flyT*5,flyT*7,.2+flyT*13);move=true}
+ if(move||dirty>0){dirty--;pose();R.render(scene,cam)}
+ requestAnimationFrame(frame)};
+window.pistol={view(y,p,z=1,m=0,b=0,px=0,py=0){yaw=y;pitch=p;zoom=z;magP=magT=m;sl=slT=b;panX=px;panY=py;ty=tp=null;vy=vp=0;pose();R.render(scene,cam)},at(p){const o=p==='mag'?new T.Vector3(445,-200,0).applyQuaternion(mag.quaternion).add(mag.position):new T.Vector3(376-sl,14,62);const v=mesh.localToWorld(o).project(cam);return[(v.x+1)*W/2,(1-v.y)*H/2]},get state(){return{yaw,pitch,zoom,spin,studio,magP,sl,rounds,loaded,busy}}};
+cv.addEventListener('webglcontextrestored',wake);
+pose();R.render(scene,cam);requestAnimationFrame(frame);
+say();$('load').classList.add('done');
+}catch(e){fail(e)}
+</script></body></html>
